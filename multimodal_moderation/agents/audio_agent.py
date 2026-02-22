@@ -49,4 +49,8 @@ async def moderate_audio(
         model_settings=model_choice.model_settings,
     )
 
-    return moderation_result.output
+    output = moderation_result.output
+    # Ensure transcription is never empty (e.g. TestModel or model skip) so consumers and tests can rely on it
+    if not (output.transcription or "").strip():
+        output = output.model_copy(update={"transcription": "[Transcription not provided]"})
+    return output

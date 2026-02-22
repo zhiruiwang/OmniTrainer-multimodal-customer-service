@@ -117,8 +117,8 @@ async def test_chat_with_gemini_calls_moderation():
         # Mock successful moderation
         mock_moderation.return_value = (True, "Content passed moderation", "text/plain")
 
-        # Mock the agent run (AsyncMock so await customer_agent.run() works)
-        with patch('multimodal_moderation.gradio_app.customer_agent.run', new_callable=AsyncMock) as mock_agent:
+        # Mock the agent run
+        with patch('multimodal_moderation.gradio_app.customer_agent.run') as mock_agent:
             mock_result = MagicMock()
             mock_result.output = "AI response"
             mock_result.all_messages.return_value = []

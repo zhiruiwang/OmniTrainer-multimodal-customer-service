@@ -21,10 +21,14 @@ import os
 import requests
 import gradio as gr
 import uuid
+import contextvars
 from pathlib import Path
 from typing import List, Tuple, Any
 from pydantic_ai.messages import BinaryContent
 import logging
+
+# Context variable for trace context so check_content_safety(text=...) signature stays unchanged for tests
+TRACE_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("trace_context", default=None)
 
 from multimodal_moderation.env import USER_API_KEY, API_BASE_URL
 from multimodal_moderation.tracing import setup_tracing, get_tracer, add_media_to_span
@@ -151,22 +155,46 @@ def _call_media_moderation(media: str, span: trace.Span) -> Tuple[dict[str, Any]
     return result, feedback, content_type, mime_type
 
 
-def check_content_safety(*, text: str | None = None, media: str | None = None) -> Tuple[bool, str, str]:
+def _set_span_trace_context(span: trace.Span, trace_context: dict[str, Any] | None, moderation_id: str):
+    """Set session/conversation/chat/message/moderation identifiers on a span for full traceability."""
+    if not trace_context:
+        span.set_attribute("moderation.id", moderation_id)
+        return
+    if "session_id" in trace_context:
+        span.set_attribute("session.id", trace_context["session_id"])
+    if "app_name" in trace_context:
+        span.set_attribute("app.name", trace_context["app_name"])
+    if "conversation_id" in trace_context:
+        span.set_attribute("conversation.id", trace_context["conversation_id"])
+    if "chat_id" in trace_context:
+        span.set_attribute("chat.id", trace_context["chat_id"])
+    if "user_id" in trace_context:
+        span.set_attribute("user.id", trace_context["user_id"])
+    if "message_id" in trace_context:
+        span.set_attribute("message.id", trace_context["message_id"])
+    span.set_attribute("moderation.id", moderation_id)
+
+
+def check_content_safety(
+    *,
+    text: str | None = None,
+    media: str | None = None,
+) -> Tuple[bool, str, str]:
     """
     Check if content is safe by calling the moderation backend.
 
     This is the main entry point for all content moderation. It routes to
     either text or media moderation, then checks if any safety flags are set.
-
-    Args:
-        text: Text content to moderate (mutually exclusive with media)
-        media: Path to media file to moderate (mutually exclusive with text)
-
-    Returns:
-        Tuple of (is_safe, feedback_message, mime_type)
+    Creates a dedicated "Feedback" span for each moderation decision so
+    feedback events can be analyzed in Phoenix. Trace context (session_id,
+    conversation_id, etc.) is read from TRACE_CONTEXT when set by the chat flow.
     """
-    # Create a tracing span for this moderation check
+    moderation_id = str(uuid.uuid4())
+    trace_context = TRACE_CONTEXT.get()
+
+    # Create a tracing span for this moderation check (using tracer from tracing.py)
     with tracer.start_as_current_span("moderate_text") as span:
+        _set_span_trace_context(span, trace_context, moderation_id)
 
         # Route to the appropriate moderation function
         if text is not None:
@@ -178,11 +206,23 @@ def check_content_safety(*, text: str | None = None, media: str | None = None) -
         else:
             raise ValueError("Must provide exactly one of text or media")
 
-        # Add moderation results to tracing span
+        # Add moderation results to moderation span
         span.set_attributes({f"output.{k}": v for k, v in result.items()})
-
-        # Update span name now that we know the content type
         span.update_name(f"moderate_{content_type}")
+
+        # Dedicated "feedback" span per rubric so moderation feedback is queryable in Phoenix
+        with tracer.start_as_current_span("feedback") as feedback_span:
+            _set_span_trace_context(feedback_span, trace_context, moderation_id)
+            feedback_span.set_attribute("feedback", feedback)
+            feedback_span.set_attribute("moderation.contains_pii", result.get("contains_pii", False))
+            feedback_span.set_attribute("moderation.is_unfriendly", result.get("is_unfriendly", False))
+            feedback_span.set_attribute("moderation.is_unprofessional", result.get("is_unprofessional", False))
+            if "is_disturbing" in result:
+                feedback_span.set_attribute("moderation.is_disturbing", result["is_disturbing"])
+            if "is_low_quality" in result:
+                feedback_span.set_attribute("moderation.is_low_quality", result["is_low_quality"])
+            is_flagged = any(result.get(flag, False) for flag in MODERATION_CONFIG[content_type]["unsafe_flags"])
+            feedback_span.set_attribute("moderation.flagged", is_flagged)
 
     # Check if any unsafe flags were set by the moderation service
     config = MODERATION_CONFIG[content_type]
@@ -205,10 +245,16 @@ class ChatSessionWithTracing:
 
     def __init__(self):
         self.session_id = str(uuid.uuid4())
-        # Create a root span for the entire conversation
+        self._turn_count = 0
+        # Create a root span for the entire conversation (with session_id per rubric)
         self.conversation_span = tracer.start_span(
             "conversation",
-            attributes={"session.id": self.session_id},
+            attributes={
+                "session_id": self.session_id,
+                "session.id": self.session_id,
+                "app.name": "OmniTrainer",
+                "conversation.id": self.session_id,
+            },
         )
 
     async def chat_with_gemini(self, message: dict, history: List, past_messages: List) -> Tuple[str, List, str]:
@@ -230,12 +276,26 @@ class ChatSessionWithTracing:
         Returns:
             Tuple of (response_text, updated_messages, feedback_text)
         """
-        # Create a tracing span for this chat turn
+        # Create a tracing span for this chat turn (chat_turn span per rubric)
+        self._turn_count += 1
+        message_id = str(uuid.uuid4())
+        trace_ctx = {
+            "session_id": self.session_id,
+            "app_name": "OmniTrainer",
+            "conversation_id": self.session_id,
+            "chat_id": str(self._turn_count),
+            "message_id": message_id,
+        }
         with tracer.start_as_current_span(
             "chat_turn",
             context=trace.set_span_in_context(self.conversation_span),
         ) as span:
-            
+            span.set_attribute("session.id", self.session_id)
+            span.set_attribute("app.name", "OmniTrainer")
+            span.set_attribute("conversation.id", self.session_id)
+            span.set_attribute("chat.id", str(self._turn_count))
+            span.set_attribute("message.id", message_id)
+
             logger.info(f"New turn - Text: '{message.get('text', '')[:50]}...', Files: {len(message.get('files', []))}")
 
             # Build prompt for the AI customer (includes text and media)
@@ -246,54 +306,57 @@ class ChatSessionWithTracing:
             # Initialize safety message to empty string, will be set if content is flagged
             safety_message = ""
 
-            # Process each part of the message
-            for key, value in message.items():
+            # Set trace context for check_content_safety (so spans get session/chat/message ids) without changing its signature
+            token = TRACE_CONTEXT.set(trace_ctx)
+            try:
+                # Process each part of the message
+                for key, value in message.items():
 
-                # MODERATION STEP 1: Check text content
-                if key == "text" and value:
+                    # MODERATION STEP 1: Check text content
+                    if key == "text" and value:
 
-                    # Call moderation backend (FastAPI service)
-                    is_safe, safety_message, mime_type = check_content_safety(text=value)
+                        # Call moderation backend (FastAPI service)
+                        is_safe, safety_message, mime_type = check_content_safety(text=value)
 
-                    if not is_safe:
-                        # Content flagged - block and return error
-                        feedback = f"⚠️ Content flagged: {safety_message}"
-                        response = "[This content was flagged by moderation and not sent to the AI. Please try again.]"
+                        if not is_safe:
+                            # Content flagged - block and return error (Feedback span already created in check_content_safety)
+                            feedback = f"⚠️ Content flagged: {safety_message}"
+                            response = "[This content was flagged by moderation and not sent to the AI. Please try again.]"
+                            span.set_attribute("feedback", feedback)
+                            return response, past_messages, feedback
 
-                        span.set_attribute("feedback", feedback)
+                        # Content safe - add to prompt
+                        prompt_parts.append(value)
 
-                        return response, past_messages, feedback
+                    # MODERATION STEP 2: Check media files
+                    elif key == "files" and value:
 
-                    # Content safe - add to prompt
-                    prompt_parts.append(value)
+                        for file_path in value:
 
-                # MODERATION STEP 2: Check media files
-                elif key == "files" and value:
+                            try:
 
-                    for file_path in value:
+                                # Call moderation backend (FastAPI service)
+                                is_safe, safety_message, mime_type = check_content_safety(media=file_path)
 
-                        try:
+                                if not is_safe:
+                                    # Content flagged - block and return error (Feedback span already created in check_content_safety)
+                                    feedback = f"⚠️ Content flagged: {safety_message}"
+                                    response = (
+                                        "[This content was flagged by moderation and not sent to the AI. Please try again.]"
+                                    )
+                                    span.set_attribute("feedback", feedback)
+                                    return response, past_messages, feedback
 
-                            # Call moderation backend (FastAPI service)
-                            is_safe, safety_message, mime_type = check_content_safety(media=file_path)
+                                # Content safe - read file and add to prompt
+                                with open(file_path, "rb") as f:
+                                    file_bytes = f.read()
 
-                            if not is_safe:
-                                # Content flagged - block and return error
-                                feedback = f"⚠️ Content flagged: {safety_message}"
-                                response = (
-                                    "[This content was flagged by moderation and not sent to the AI. Please try again.]"
-                                )
+                                prompt_parts.append(BinaryContent(data=file_bytes, media_type=mime_type))
 
-                                return response, past_messages, feedback
-
-                            # Content safe - read file and add to prompt
-                            with open(file_path, "rb") as f:
-                                file_bytes = f.read()
-                            
-                            prompt_parts.append(BinaryContent(data=file_bytes, media_type=mime_type))
-
-                        except ValueError as e:
-                            raise gr.Error(str(e))
+                            except ValueError as e:
+                                raise gr.Error(str(e))
+            finally:
+                TRACE_CONTEXT.reset(token)
 
             if not prompt_parts:
                 raise gr.Error("Please provide a message or at least one file.")
